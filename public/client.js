@@ -335,6 +335,7 @@ function renderJobs(jobs) {
                 ? `<div class="lane-code-box">
                     <input type="text" id="lane-code-${j.id}-${l.uid}" placeholder="${l.twoStepType === "2fa" ? "6-digit 2FA code" : "4-digit PIN"}" inputmode="numeric" maxlength="10" class="mono-input">
                     <button type="button" class="btn btn-gold btn-mini" onclick="submitLaneCode('${j.id}','${l.uid}')">Resume @${l.user}</button>
+                    ${l.twoStepType === "2fa" ? `<button type="button" class="btn btn-secondary btn-mini" onclick="resendLaneCode('${j.id}','${l.uid}')">📧 Send / Resend Email 2FA</button>` : ""}
                   </div>`
                 : `<div class="lane-log">${l.lastLog || ""}</div>`
             }
@@ -399,6 +400,19 @@ window.submitLaneCode = async (jobId, uid) => {
     await refreshStatus();
   } else {
     showToast(r.data.error || "Invalid code", "error");
+  }
+};
+
+window.resendLaneCode = async (jobId, uid) => {
+  const r = await api("/api/pipeline/lane-resend", {
+    method: "POST",
+    body: JSON.stringify({ jobId, uid })
+  });
+  if (r.ok) {
+    showToast(r.data.message || "2FA code sent to your email!", "success");
+    await refreshStatus();
+  } else {
+    showToast(r.data.error || "Could not send 2FA email", "error");
   }
 };
 

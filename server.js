@@ -1027,6 +1027,41 @@ app.post("/api/pipeline/lane-resume", async (req, res) => {
   res.json({ success: true, job: serializeJob(job) });
 });
 
+app.post("/api/pipeline/lane-resend", async (req, res) => {
+  const token = req.headers["x-client-token"];
+  if (!token || !workspaces.has(token)) return res.status(401).json({ error: "Unauthenticated" });
+  const ws = workspaces.get(token);
+
+  const { jobId, uid } = req.body || {};
+  const job = ws.jobs.find((j) => j.id === jobId);
+  const lane = job?.lanes.find((l) => l.uid === uid);
+  const acc = ws.accounts.get(uid);
+  if (!lane || !acc) return res.status(404).json({ error: "Sender lane not found." });
+
+  try {
+    const r = await fetch("https://lagoslife.app/api/auth/2fa", {
+      method: "POST",
+      headers: {
+        cookie: acc.cookie,
+        "content-type": "application/json",
+        accept: "application/json",
+        origin: "https://lagoslife.app",
+        referer: "https://lagoslife.app/",
+        "user-agent": UA
+      },
+      body: JSON.stringify({ action: "send" })
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      return res.status(r.status).json({ error: d.error || "Failed to send 2FA email code." });
+    }
+    job.logs.push(`[${new Date().toLocaleTimeString()}] 📧 @${lane.user}: 2FA email code sent${d.to ? ` to ${d.to}` : ""}`);
+    res.json({ success: true, message: d.to ? `2FA code sent to ${d.to}` : "2FA code sent to your email!" });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.post("/api/pipeline/start-now", (req, res) => {
   const token = req.headers["x-client-token"];
   if (!token || !workspaces.has(token)) return res.status(401).json({ error: "Unauthenticated" });
