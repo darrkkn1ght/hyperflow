@@ -53,8 +53,54 @@ function serializeAccount(acc) {
     hasPin: Boolean(acc.pin),
     cookie: acc.cookie,
     status: acc.status || "ACTIVE",
+    hasTotp: Boolean(acc.totpSecret),
     lastSyncedAt: acc.lastSyncedAt || Date.now()
   };
+}
+
+// ===========================================================================
+// RFC 6238 TOTP GENERATOR (Zero External Dependencies)
+// ===========================================================================
+function base32ToBuffer(secret) {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  const clean = String(secret || "").toUpperCase().replace(/[^A-Z2-7]/g, "");
+  let bits = 0;
+  let value = 0;
+  const out = [];
+  for (const ch of clean) {
+    const idx = alphabet.indexOf(ch);
+    if (idx === -1) continue;
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(out);
+}
+
+function generateTotpForStep(secret, step) {
+  const key = base32ToBuffer(secret);
+  const msg = Buffer.alloc(8);
+  msg.writeBigUInt64BE(BigInt(step));
+  const hmac = crypto.createHmac("sha1", key).update(msg).digest();
+  const offset = hmac[hmac.length - 1] & 0x0f;
+  const bin =
+    ((hmac[offset] & 0x7f) << 24) |
+    ((hmac[offset + 1] & 0xff) << 16) |
+    ((hmac[offset + 2] & 0xff) << 8) |
+    (hmac[offset + 3] & 0xff);
+  return String(bin % 1_000_000).padStart(6, "0");
+}
+
+function generateTotpCandidates(secret) {
+  const step = Math.floor(Date.now() / 30000);
+  return [
+    generateTotpForStep(secret, step),
+    generateTotpForStep(secret, step - 1),
+    generateTotpForStep(secret, step + 1)
+  ];
 }
 
 function serializeJob(job) {
@@ -241,7 +287,9 @@ app.post("/api/vault/login", async (req, res) => {
       name: info.name,
       money: info.money,
       cookie: cookieStr,
+      password: password || ws.accounts.get(info.uid)?.password || null,
       pin: pin ? String(pin).trim() : (ws.accounts.get(info.uid)?.pin || null),
+      totpSecret: ws.accounts.get(info.uid)?.totpSecret || null,
       twoStepCode: null,
       status: "ACTIVE",
       lastSyncedAt: Date.now()
@@ -741,6 +789,33 @@ function runPipelineLane(job, lane, account) {
             lower.includes("verification") ||
             lower.includes("challenge")
           ) {
+            if (account.totpSecret) {
+              let elevated = false;
+              for (const totpCode of generateTotpCandidates(account.totpSecret)) {
+                try {
+                  const twoFaRes = await fetch("https://lagoslife.app/api/auth/2fa", {
+                    method: "POST",
+                    headers: {
+                      cookie: account.cookie,
+                      "content-type": "application/json",
+                      origin: "https://lagoslife.app",
+                      referer: "https://lagoslife.app/",
+                      "user-agent": UA
+                    },
+                    body: JSON.stringify({ action: "step", code: totpCode })
+                  });
+                  if (twoFaRes.ok) {
+                    const newCookies = extractSetCookies(twoFaRes.headers);
+                    if (newCookies.length) account.cookie = mergeCookies(account.cookie, newCookies);
+                    elevated = true;
+                    lane.logs.push(`Auto-2FA TOTP verified (${totpCode}) ✅`);
+                    job.logs.push(`[${new Date().toLocaleTimeString()}] 🔐 @${lane.user}: Auto-2FA TOTP verified! Continuing...`);
+                    break;
+                  }
+                } catch {}
+              }
+              if (elevated) continue;
+            }
             lane.status = "PAUSED";
             lane.needsTwoStep = true;
             lane.twoStepType = "2fa";
@@ -1025,6 +1100,104 @@ app.post("/api/pipeline/lane-resume", async (req, res) => {
   lane.twoStepType = null;
   runPipelineLane(job, lane, acc);
   res.json({ success: true, job: serializeJob(job) });
+});
+
+app.post("/api/vault/auto-2fa", async (req, res) => {
+  const token = req.headers["x-client-token"];
+  if (!token || !workspaces.has(token)) return res.status(401).json({ error: "Unauthenticated" });
+  const ws = workspaces.get(token);
+
+  const { uid, action, password, emailCode } = req.body || {};
+  const acc = ws.accounts.get(uid);
+  if (!acc) return res.status(404).json({ error: "Account not found." });
+
+  const call2fa = async (payload) => {
+    const r = await fetch("https://lagoslife.app/api/auth/2fa", {
+      ...(payload ? { method: "POST", body: JSON.stringify(payload) } : {}),
+      headers: {
+        cookie: acc.cookie,
+        "content-type": "application/json",
+        accept: "application/json",
+        origin: "https://lagoslife.app",
+        referer: "https://lagoslife.app/",
+        "user-agent": UA
+      }
+    });
+    const d = await r.json().catch(() => ({}));
+    const newCookies = extractSetCookies(r.headers);
+    if (newCookies.length) acc.cookie = mergeCookies(acc.cookie, newCookies);
+    return { ok: r.ok, status: r.status, data: d };
+  };
+
+  try {
+    if (action === "disable") {
+      if (!acc.totpSecret) {
+        acc.totpSecret = null;
+        return res.json({ success: true, account: serializeAccount(acc) });
+      }
+      let offRes = null;
+      for (const c of generateTotpCandidates(acc.totpSecret)) {
+        offRes = await call2fa({ action: "off", code: c });
+        if (offRes.ok && offRes.data?.ok !== false) break;
+      }
+      if (!offRes?.ok || offRes.data?.ok === false) {
+        return res.status(400).json({ error: offRes?.data?.error || "Could not disable Auto-2FA." });
+      }
+      acc.totpSecret = null;
+      return res.json({ success: true, account: serializeAccount(acc) });
+    }
+
+    // action === "enable"
+    const state = await call2fa(null);
+    if (!state.ok) return res.status(state.status).json({ error: state.data?.error || "Could not read 2FA state." });
+
+    if (state.data.on && state.data.method === "app") {
+      return res.status(400).json({ error: "Authenticator App is already enabled on this account." });
+    }
+    if (state.data.on && state.data.method === "email") {
+      if (!emailCode) {
+        await call2fa({ action: "send" }).catch(() => {});
+        return res.status(400).json({
+          needsEmailCode: true,
+          error: `Email 2FA is currently ON (${state.data.to || "your email"}). A code was sent — enter it to switch to Instant Auto-2FA.`
+        });
+      }
+      const off = await call2fa({ action: "off", code: String(emailCode).trim() });
+      if (!off.ok || off.data?.ok === false) {
+        return res.status(400).json({ error: off.data?.error || "Invalid email 2FA code." });
+      }
+    }
+
+    const effectivePwd = String(password || acc.password || "");
+    if (!effectivePwd) {
+      return res.status(400).json({ needsPassword: true, error: "Enter this account's password to enable Instant Auto-2FA." });
+    }
+
+    const setup = await call2fa({ action: "setup_app", password: effectivePwd });
+    if (!setup.ok || !setup.data?.secret) {
+      return res.status(400).json({ error: setup.data?.error || "Failed to start Authenticator setup." });
+    }
+    acc.password = effectivePwd;
+    const secret = String(setup.data.secret).toUpperCase().replace(/[^A-Z2-7]/g, "");
+
+    let confirmRes = null;
+    for (const c of generateTotpCandidates(secret)) {
+      confirmRes = await call2fa({ action: "confirm", method: "app", code: c });
+      if (confirmRes.ok && confirmRes.data?.ok !== false) break;
+    }
+    if (!confirmRes?.ok || confirmRes.data?.ok === false) {
+      return res.status(400).json({ error: confirmRes?.data?.error || "Failed to confirm Authenticator key." });
+    }
+
+    acc.totpSecret = secret;
+    return res.json({
+      success: true,
+      backup: Array.isArray(confirmRes.data?.backup) ? confirmRes.data.backup : [],
+      account: serializeAccount(acc)
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
 });
 
 app.post("/api/pipeline/lane-resend", async (req, res) => {

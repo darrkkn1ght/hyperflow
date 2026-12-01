@@ -232,6 +232,7 @@ function renderFleet() {
           </label>
           <div class="fleet-right">
             <span class="fleet-bal">${fmtMoney(a.money)}</span>
+            <button type="button" class="hf-btn hf-btn-xs" onclick="toggleAuto2fa('${a.uid}', ${Boolean(a.hasTotp)})">${a.hasTotp ? "✅ Auto-2FA" : "🔐 Auto-2FA"}</button>
             <button type="button" class="hf-btn hf-btn-xs" onclick="promptAccountPin('${a.uid}')">PIN</button>
             <button type="button" class="hf-icon-btn" onclick="removeAccount('${a.uid}')" title="Remove preset">✕</button>
           </div>
@@ -261,6 +262,46 @@ window.promptAccountPin = async (uid) => {
     localStorage.setItem(PRESETS_STORAGE_KEY, JSON.stringify(presets));
     showToast("Preset PIN updated.", "success");
     await refreshStatus();
+  }
+};
+
+window.toggleAuto2fa = async (uid, hasTotp) => {
+  if (hasTotp) {
+    if (!window.confirm("Turn OFF Instant Auto-2FA (App TOTP) on this account?")) return;
+    const r = await api("/api/vault/auto-2fa", { method: "POST", body: JSON.stringify({ uid, action: "disable" }) });
+    if (r.ok) {
+      accounts = accounts.map((a) => (a.uid === uid ? r.data.account : a));
+      renderFleet();
+      showToast("Auto-2FA turned off.", "success");
+    } else {
+      showToast(r.data.error || "Could not turn off Auto-2FA", "error");
+    }
+    return;
+  }
+
+  let body = { uid, action: "enable" };
+  let r = await api("/api/vault/auto-2fa", { method: "POST", body: JSON.stringify(body) });
+  if (!r.ok && r.data?.needsEmailCode) {
+    const emailCode = window.prompt(r.data.error);
+    if (!emailCode) return;
+    body.emailCode = emailCode.trim();
+    r = await api("/api/vault/auto-2fa", { method: "POST", body: JSON.stringify(body) });
+  }
+  if (!r.ok && r.data?.needsPassword) {
+    const password = window.prompt(r.data.error);
+    if (!password) return;
+    body.password = password;
+    r = await api("/api/vault/auto-2fa", { method: "POST", body: JSON.stringify(body) });
+  }
+  if (r.ok) {
+    accounts = accounts.map((a) => (a.uid === uid ? r.data.account : a));
+    renderFleet();
+    showToast("Instant Auto-2FA (TOTP) enabled! Transfers will auto-verify.", "success");
+    if (Array.isArray(r.data.backup) && r.data.backup.length) {
+      window.alert("Instant Auto-2FA Enabled!\nSave these backup codes:\n\n" + r.data.backup.join("\n"));
+    }
+  } else {
+    showToast(r.data.error || "Failed to enable Auto-2FA", "error");
   }
 };
 
